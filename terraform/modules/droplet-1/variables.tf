@@ -7,11 +7,11 @@ variable "droplet_name" {
 variable "region" {
   description = "DigitalOcean region where the droplet will be created."
   type        = string
-  default     = "ams3"
+  default     = "nyc3"
 }
 
 variable "image" {
   description = "Droplet image of the chosen OS."
   type        = string
-  default     = "ubuntu-24-04-x64"
+  default     = "debian-13-x64"
 }
