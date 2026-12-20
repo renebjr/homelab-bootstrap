@@ -1,0 +1,33 @@
+---
+- name: Use the official Debian package mirror
+  hosts: servers
+  become: true
+  tasks:
+    - name: Require Debian
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Debian'
+        fail_msg: This playbook only supports Debian hosts.
+
+    - name: Check for the Debian mirror list
+      ansible.builtin.stat:
+        path: /etc/apt/mirrors/debian.list
+      register: debian_mirror_list
+
+    - name: Require a Debian mirror list
+      ansible.builtin.assert:
+        that:
+          - debian_mirror_list.stat.exists
+        fail_msg: This host does not use /etc/apt/mirrors/debian.list.
+
+    - name: Set the Debian mirror to the official CDN
+      ansible.builtin.copy:
+        dest: /etc/apt/mirrors/debian.list
+        content: "http://deb.debian.org/debian\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Refresh apt package cache
+      ansible.builtin.apt:
+        update_cache: true

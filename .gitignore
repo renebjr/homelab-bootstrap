@@ -6,3 +6,5 @@
 crash.log
 override.tf
 override.tf.json
+
+inventory.ini

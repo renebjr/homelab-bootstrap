@@ -1,0 +1,9 @@
+---
+- name: Upgrade apt packages
+  hosts: servers
+  become: true
+  tasks:
+    - name: Update apt cache and upgrade installed packages
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: safe
