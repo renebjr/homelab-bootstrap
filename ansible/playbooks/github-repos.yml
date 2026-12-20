@@ -1,0 +1,98 @@
+---
+- name: Install Git and GitHub CLI and clone repositories
+  hosts: servers
+  vars:
+    github_code_directory: "{{ ansible_facts['user_dir'] }}/code"
+  tasks:
+    - name: Require Debian, an SSH user, and a user home directory
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Debian'
+          - ansible_user is defined
+          - ansible_facts['user_dir'] is defined
+        fail_msg: This playbook requires a Debian host and an SSH user.
+
+    - name: Require GH_TOKEN from the controller environment
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', 'GH_TOKEN') | length > 0
+        fail_msg: Set GH_TOKEN in the SOPS-provided environment.
+
+    - name: Install Git, GitHub CLI, and repository prerequisites
+      become: true
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - git
+          - gh
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Check the existing GitHub CLI token
+      ansible.builtin.command:
+        argv:
+          - gh
+          - auth
+          - token
+          - --hostname
+          - github.com
+      register: github_current_token
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Authenticate GitHub CLI with GH_TOKEN
+      ansible.builtin.command:
+        argv:
+          - gh
+          - auth
+          - login
+          - --hostname
+          - github.com
+          - --with-token
+        stdin: "{{ lookup('ansible.builtin.env', 'GH_TOKEN') }}"
+      when: >-
+        github_current_token.rc != 0 or
+        github_current_token.stdout != lookup('ansible.builtin.env', 'GH_TOKEN')
+      no_log: true
+
+    - name: Configure Git to use GitHub CLI credentials
+      ansible.builtin.command:
+        argv:
+          - gh
+          - auth
+          - setup-git
+      changed_when: false
+
+    - name: Create the code directory
+      ansible.builtin.file:
+        path: "{{ github_code_directory }}"
+        state: directory
+        mode: "0755"
+
+    - name: List repositories owned by the authenticated account
+      ansible.builtin.command:
+        argv:
+          - gh
+          - repo
+          - list
+          - --limit
+          - "1000"
+          - --json
+          - nameWithOwner
+          - --jq
+          - ".[].nameWithOwner"
+      register: github_owned_repositories
+      changed_when: false
+
+    - name: Clone repositories that are not already present
+      ansible.builtin.command:
+        argv:
+          - gh
+          - repo
+          - clone
+          - "{{ item }}"
+          - "{{ github_code_directory }}/{{ item.split('/')[-1] }}"
+        creates: "{{ github_code_directory }}/{{ item.split('/')[-1] }}"
+      loop: "{{ github_owned_repositories.stdout_lines }}"

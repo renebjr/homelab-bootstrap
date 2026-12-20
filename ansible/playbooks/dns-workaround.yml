@@ -1,0 +1,110 @@
+---
+- name: Route public DNS through network resolvers
+  hosts: servers
+  become: true
+  tasks:
+    - name: Require Debian
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Debian'
+        fail_msg: This playbook only supports Debian hosts.
+
+    - name: Read the tailnet DNS suffix
+      ansible.builtin.command:
+        argv:
+          - awk
+          - "/^search[[:space:]]/ { print $2; exit }"
+          - /etc/resolv.conf
+      register: tailnet_dns_suffix
+      changed_when: false
+
+    - name: Require a tailnet DNS suffix
+      ansible.builtin.assert:
+        that:
+          - tailnet_dns_suffix.stdout | length > 0
+        fail_msg: Could not find the Tailscale DNS suffix in /etc/resolv.conf.
+
+    - name: Create systemd-resolved configuration directory
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Disable the systemd-resolved DNS stub listener
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/99-disable-stub.conf
+        content: |
+          [Resolve]
+          DNSStubListener=no
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart systemd-resolved
+
+    - name: Use systemd-resolved upstream servers directly
+      ansible.builtin.file:
+        src: /run/systemd/resolve/resolv.conf
+        dest: /etc/resolv.conf
+        state: link
+        force: true
+      notify: Restart systemd-resolved
+
+    - name: Apply systemd-resolved configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read Tailscale DNS routing
+      ansible.builtin.command:
+        argv:
+          - resolvectl
+          - status
+          - tailscale0
+      register: tailscale_dns_status
+      changed_when: false
+
+    - name: Restrict Tailscale DNS to the tailnet suffix
+      ansible.builtin.command:
+        argv:
+          - resolvectl
+          - domain
+          - tailscale0
+          - "{{ tailnet_dns_suffix.stdout }}"
+      when: "'~.' in tailscale_dns_status.stdout"
+      register: tailscale_domain_update
+
+    - name: Stop using Tailscale as the default DNS route
+      ansible.builtin.command:
+        argv:
+          - resolvectl
+          - default-route
+          - tailscale0
+          - "no"
+      when: "'Default Route: yes' in tailscale_dns_status.stdout"
+      register: tailscale_default_route_update
+
+    - name: Flush the systemd-resolved cache
+      ansible.builtin.command:
+        argv:
+          - resolvectl
+          - flush-caches
+      when: >-
+        tailscale_domain_update.changed | default(false) or
+        tailscale_default_route_update.changed | default(false)
+      changed_when: false
+
+    - name: Verify Debian mirror DNS resolution
+      ansible.builtin.command:
+        argv:
+          - getent
+          - ahostsv4
+          - deb.debian.org
+      register: debian_dns_check
+      changed_when: false
+      failed_when: debian_dns_check.rc != 0 or debian_dns_check.stdout | length == 0
+
+  handlers:
+    - name: Restart systemd-resolved
+      ansible.builtin.service:
+        name: systemd-resolved
+        state: restarted

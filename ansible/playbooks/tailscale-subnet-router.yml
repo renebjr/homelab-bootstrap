@@ -1,0 +1,118 @@
+---
+- name: Install and configure a Tailscale subnet router
+  hosts: servers
+  become: true
+  vars:
+    tailscale_advertised_route: >-
+      {{ ansible_facts['default_ipv4']['network'] }}/{{ ansible_facts['default_ipv4']['prefix'] }}
+  tasks:
+    - name: Require Debian and default IPv4 route facts
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Debian'
+          - "'default_ipv4' in ansible_facts and 'network' in ansible_facts['default_ipv4'] and 'prefix' in ansible_facts['default_ipv4']"
+        fail_msg: This playbook requires Debian and a default IPv4 network and prefix.
+
+    - name: Install repository prerequisite
+      ansible.builtin.apt:
+        name: ca-certificates
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create apt keyrings directory
+      ansible.builtin.file:
+        path: /usr/share/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Tailscale repository signing key
+      ansible.builtin.get_url:
+        url: "https://pkgs.tailscale.com/stable/debian/{{ ansible_facts['distribution_release'] }}.noarmor.gpg"
+        dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+        mode: "0644"
+
+    - name: Configure Tailscale apt repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/tailscale.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian {{ ansible_facts['distribution_release'] }} main
+
+    - name: Install Tailscale
+      ansible.builtin.apt:
+        name: tailscale
+        state: present
+        update_cache: true
+
+    - name: Enable IPv4 forwarding
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.d/99-tailscale.conf
+        regexp: "^net.ipv4.ip_forward\\s*="
+        line: net.ipv4.ip_forward = 1
+        create: true
+        mode: "0644"
+      notify: Apply sysctl settings
+
+    - name: Enable IPv6 forwarding
+      ansible.builtin.lineinfile:
+        path: /etc/sysctl.d/99-tailscale.conf
+        regexp: "^net.ipv6.conf.all.forwarding\\s*="
+        line: net.ipv6.conf.all.forwarding = 1
+        create: true
+        mode: "0644"
+      notify: Apply sysctl settings
+
+    - name: Apply forwarding settings before advertising routes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure Tailscale is enabled and running
+      ansible.builtin.service:
+        name: tailscaled
+        state: started
+        enabled: true
+
+    - name: Read Tailscale connection state
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - status
+          - --json
+      register: tailscale_status
+      changed_when: false
+      failed_when:
+        - tailscale_status.rc != 0
+        - "'BackendState' not in tailscale_status.stdout"
+
+    - name: Store Tailscale backend state
+      ansible.builtin.set_fact:
+        tailscale_backend_state: "{{ (tailscale_status.stdout | from_json).BackendState }}"
+
+    - name: Require an auth key for initial login
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', 'TS_AUTH_KEY') | length > 0
+        fail_msg: Set TS_AUTH_KEY in the SOPS environment before the initial login.
+      when: tailscale_backend_state != 'Running'
+
+    - name: Authenticate Tailscale with the auth key
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - up
+          - "--auth-key={{ lookup('ansible.builtin.env', 'TS_AUTH_KEY') }}"
+      when: tailscale_backend_state != 'Running'
+      no_log: true
+
+    - name: Ensure the default IPv4 subnet is advertised without SNAT
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - set
+          - "--advertise-routes={{ tailscale_advertised_route }}"
+          - --snat-subnet-routes=false
+      changed_when: false
+
+  handlers:
+    - name: Apply sysctl settings
+      ansible.builtin.command: sysctl --system
